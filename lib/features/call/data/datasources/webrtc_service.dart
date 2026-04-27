@@ -33,8 +33,12 @@ class PeerConnection {
   RTCDataChannel? _dataChannel;
   MediaStream? _localStream;
   int _sequence = 0;
+  int _remoteSequence = 0; // tracks the web's last offer sequence
   bool _closed = false;
   bool _initialNegotiationDone = false;
+  bool _waitingForAnswer = false;
+  bool _handlingOffer = false;
+  bool _negotiationComplete = false; // true after first full offer/answer cycle
   final List<RTCIceCandidate> _pendingIce = [];
 
   bool get hasPriority => remoteSessionId > selfSessionId;
@@ -45,20 +49,6 @@ class PeerConnection {
 
     _pc = await createPeerConnection({'iceServers': _iceServers.map((s) => s.toMap()).toList()});
 
-    // §1.5 Step 9: Pre-add 3 transceivers [audio, camera, screen] — EXACT order
-    await _pc!.addTransceiver(
-      kind: RTCRtpMediaType.RTCRtpMediaTypeAudio,
-      init: RTCRtpTransceiverInit(direction: TransceiverDirection.SendRecv),
-    );
-    await _pc!.addTransceiver(
-      kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
-      init: RTCRtpTransceiverInit(direction: TransceiverDirection.SendRecv),
-    );
-    await _pc!.addTransceiver(
-      kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
-      init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
-    );
-
     // §1.5 Step 8: Negotiated data channel BEFORE any SDP
     _dataChannel = await _pc!.createDataChannel(
       'notifications',
@@ -68,6 +58,42 @@ class PeerConnection {
       try { onDataChannelMessage(jsonDecode(msg.text) as Map<String, dynamic>); } catch (_) {}
     };
 
+    // §1.5 Step 9: Pre-add 3 transceivers [audio, camera, screen] BEFORE any SDP.
+    // This ensures our answer ALWAYS includes all 3 m-lines even if the web's
+    // initial offer only has m=application (no mic active yet).
+    // Using addTransceiver() here (not addTrack()) so we control direction explicitly.
+    final audioTransceiver = await _pc!.addTransceiver(
+      kind: RTCRtpMediaType.RTCRtpMediaTypeAudio,
+      init: RTCRtpTransceiverInit(direction: TransceiverDirection.SendRecv),
+    );
+    final videoTransceiver = await _pc!.addTransceiver(
+      kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
+      init: RTCRtpTransceiverInit(direction: TransceiverDirection.SendRecv),
+    );
+    // Screen share — receive only on mobile
+    await _pc!.addTransceiver(
+      kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
+      init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
+    );
+
+    // §1.5 Step 10: replaceTrack with local media on the pre-added transceivers
+    if (_localStream != null) {
+      final audioTracks = _localStream!.getAudioTracks();
+      final videoTracks = _localStream!.getVideoTracks();
+      if (audioTracks.isNotEmpty) {
+        await audioTransceiver.sender.replaceTrack(audioTracks.first);
+        debugPrint('[PC:$remoteSessionId] replaceTrack audio');
+      }
+      if (videoTracks.isNotEmpty) {
+        await videoTransceiver.sender.replaceTrack(videoTracks.first);
+        debugPrint('[PC:$remoteSessionId] replaceTrack video');
+      }
+    } else {
+      // No local media — set to recvonly
+      await audioTransceiver.setDirection(TransceiverDirection.RecvOnly);
+      await videoTransceiver.setDirection(TransceiverDirection.RecvOnly);
+    }
+
     _pc!.onIceCandidate = (c) {
       if (_closed || c.candidate == null || c.candidate!.isEmpty) return;
       _sendIceCandidate(c);
@@ -75,54 +101,32 @@ class PeerConnection {
 
     _pc!.onTrack = (event) {
       debugPrint('[PC:$remoteSessionId] onTrack kind=${event.track.kind} streams=${event.streams.length}');
+      if (event.track.kind == 'audio') Helper.setSpeakerphoneOn(true);
       if (event.streams.isNotEmpty) {
         onRemoteStream(event.streams.first);
       } else {
-        // Unified Plan: track without stream — wrap in synthetic stream
         () async {
           try {
             final s = await createLocalMediaStream('synthetic_$remoteSessionId');
             s.addTrack(event.track);
             onRemoteStream(s);
-          } catch (_) {
-            onRemoteStream(null);
-          }
+          } catch (_) { onRemoteStream(null); }
         }();
       }
     };
 
     _pc!.onConnectionState = (state) {
       debugPrint('[PC:$remoteSessionId] connectionState=$state');
-      if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
-        onConnectionFailed();
-      }
+      if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) onConnectionFailed();
     };
     _pc!.onIceConnectionState = (s) => debugPrint('[PC:$remoteSessionId] iceConnectionState=$s');
     _pc!.onSignalingState = (s) => debugPrint('[PC:$remoteSessionId] signalingState=$s');
 
     _pc!.onRenegotiationNeeded = () {
-      if (!_initialNegotiationDone) return; // Don't offer before first exchange
+      if (!_initialNegotiationDone || _waitingForAnswer || _handlingOffer || _negotiationComplete) return;
       debugPrint('[PC:$remoteSessionId] onRenegotiationNeeded');
       _createAndSendOffer();
     };
-
-    // §1.5 Step 10: attach local tracks by index
-    await _attachLocalTracks();
-  }
-
-  Future<void> _attachLocalTracks() async {
-    if (_pc == null || _localStream == null) return;
-    final transceivers = await _pc!.getTransceivers();
-    final audio = _localStream!.getAudioTracks();
-    final video = _localStream!.getVideoTracks();
-    if (audio.isNotEmpty && transceivers.isNotEmpty) {
-      await transceivers[0].sender.replaceTrack(audio.first);
-      debugPrint('[PC:$remoteSessionId] audio → transceiver[0]');
-    }
-    if (video.isNotEmpty && transceivers.length > 1) {
-      await transceivers[1].sender.replaceTrack(video.first);
-      debugPrint('[PC:$remoteSessionId] video → transceiver[1]');
-    }
   }
 
   Future<void> handleOffer(Map<String, dynamic> payload) async {
@@ -131,50 +135,70 @@ class PeerConnection {
     final pc = _pc;
     if (pc == null) return;
 
-    final state = await pc.getSignalingState();
-    debugPrint('[PC:$remoteSessionId] handleOffer state=$state');
+    _handlingOffer = true;
+    try {
+      final state = await pc.getSignalingState();
+      debugPrint('[PC:$remoteSessionId] handleOffer state=$state');
 
-    if (state != RTCSignalingState.RTCSignalingStateStable) {
-      if (hasPriority) {
-        // Remote has higher ID = priority. Roll back our offer and accept theirs.
-        try { await pc.setLocalDescription(RTCSessionDescription('', 'rollback')); }
-        catch (e) { debugPrint('[PC:$remoteSessionId] rollback failed: $e'); }
-      } else {
-        debugPrint('[PC:$remoteSessionId] ignoring offer (we have priority)');
-        return;
+      if (state != RTCSignalingState.RTCSignalingStateStable) {
+        if (hasPriority) {
+          try { await pc.setLocalDescription(RTCSessionDescription('', 'rollback')); }
+          catch (e) { debugPrint('[PC:$remoteSessionId] rollback failed: $e'); }
+        } else {
+          debugPrint('[PC:$remoteSessionId] ignoring offer (we have priority)');
+          return;
+        }
       }
+
+      final sdpObj = payload['sdp'];
+      if (sdpObj is! Map) return;
+      final sdp = sdpObj['sdp']?.toString();
+      final type = sdpObj['type']?.toString();
+      if (sdp == null || type == null) return;
+
+      // Track the web's sequence so our offer uses a higher number
+      final remoteSeq = payload['sequence'] as int? ?? 0;
+      if (remoteSeq > _remoteSequence) _remoteSequence = remoteSeq;
+
+      await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
+      await _drainPendingIce();
+
+      final answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+
+      final local = await pc.getLocalDescription();
+      if (local?.sdp != null) {
+        final lines = local!.sdp!.split('\n')
+            .where((l) => l.startsWith('m=') || l.startsWith('a=sendrecv') ||
+                l.startsWith('a=recvonly') || l.startsWith('a=sendonly') ||
+                l.startsWith('a=inactive'))
+            .join(' | ');
+        debugPrint('[PC:$remoteSessionId] ANSWER SDP: $lines');
+      }
+
+      final isFirst = !_initialNegotiationDone;
+      _initialNegotiationDone = true;
+
+      if (isFirst) {
+        // Send answer and our offer simultaneously — don't await the answer
+        // HTTP call before creating the offer. The web's _recover() timeout
+        // (~2s) means we must get our offer to the web as fast as possible.
+        _handlingOffer = false;
+        unawaited(_notify({'event': 'answer', 'channelId': channelId,
+            'payload': {'sdp': {'type': answer.type, 'sdp': answer.sdp}}}));
+        await _createAndSendOffer();
+      } else {
+        await _notify({'event': 'answer', 'channelId': channelId,
+            'payload': {'sdp': {'type': answer.type, 'sdp': answer.sdp}}});
+      }
+    } finally {
+      _handlingOffer = false;
     }
-
-    final sdpObj = payload['sdp'];
-    if (sdpObj is! Map) return;
-    final sdp = sdpObj['sdp']?.toString();
-    final type = sdpObj['type']?.toString();
-    if (sdp == null || type == null) return;
-
-    await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
-    await _drainPendingIce();
-
-    final answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    _initialNegotiationDone = true;
-
-    // Log answer SDP for Hypothesis B check
-    final local = await pc.getLocalDescription();
-    if (local?.sdp != null) {
-      final lines = local!.sdp!.split('\n')
-          .where((l) => l.startsWith('m=') || l.startsWith('a=sendrecv') ||
-              l.startsWith('a=recvonly') || l.startsWith('a=sendonly') ||
-              l.startsWith('a=inactive'))
-          .join(' | ');
-      debugPrint('[PC:$remoteSessionId] ANSWER SDP: $lines');
-    }
-
-    await _notify({'event': 'answer', 'channelId': channelId,
-        'payload': {'sdp': {'type': answer.type, 'sdp': answer.sdp}}});
   }
 
   Future<void> handleAnswer(Map<String, dynamic> payload) async {
     if (_closed || _pc == null) return;
+    debugPrint('[PC:$remoteSessionId] handleAnswer called — state=${await _pc!.getSignalingState()}');
     final state = await _pc!.getSignalingState();
     if (state != RTCSignalingState.RTCSignalingStateHaveLocalOffer &&
         state != RTCSignalingState.RTCSignalingStateHaveLocalPrAnswer) {
@@ -186,9 +210,15 @@ class PeerConnection {
     final sdp = sdpObj['sdp']?.toString();
     final type = sdpObj['type']?.toString();
     if (sdp == null || type == null) return;
-    await _pc!.setRemoteDescription(RTCSessionDescription(sdp, type));
-    await _drainPendingIce();
-    _initialNegotiationDone = true;
+    try {
+      await _pc!.setRemoteDescription(RTCSessionDescription(sdp, type));
+      await _drainPendingIce();
+      _initialNegotiationDone = true;
+      _waitingForAnswer = false;
+      _negotiationComplete = true; // full cycle done — suppress further renegotiation
+    } catch (e) {
+      debugPrint('[PC:$remoteSessionId] handleAnswer setRemoteDescription failed: $e');
+    }
   }
 
   Future<void> handleIceCandidate(Map<String, dynamic> payload) async {
@@ -222,14 +252,26 @@ class PeerConnection {
   }
 
   Future<void> _createAndSendOffer() async {
-    if (_closed || _pc == null) return;
+    if (_closed || _pc == null || _waitingForAnswer) return;
     try {
-      _sequence++;
+      // Use remoteSequence+1 so the web's acceptOffer filter passes.
+      // Web rejects offers with sequence <= session.sequence (its own last seq).
+      _sequence = _remoteSequence + 1;
+      _waitingForAnswer = true;
       final offer = await _pc!.createOffer();
       await _pc!.setLocalDescription(offer);
+
+      final sdpLines = offer.sdp?.split('\r\n')
+          .where((l) => l.startsWith('m=') || l.startsWith('a=sendrecv') ||
+              l.startsWith('a=recvonly') || l.startsWith('a=sendonly') ||
+              l.startsWith('a=inactive') || l.startsWith('a=mid'))
+          .join(' | ') ?? '';
+      debugPrint('[PC:$remoteSessionId] OFFER SDP (seq:$_sequence): $sdpLines');
+
       await _notify({'event': 'offer', 'channelId': channelId,
           'payload': {'sdp': {'type': offer.type, 'sdp': offer.sdp}, 'sequence': _sequence}});
     } catch (e) {
+      _waitingForAnswer = false;
       debugPrint('[PC:$remoteSessionId] createOffer failed: $e');
     }
   }
@@ -245,13 +287,18 @@ class PeerConnection {
   }
 
   Future<void> _notify(Map<String, dynamic> content) async {
-    await _sendNotifications([PeerNotification(
-      senderSessionId: selfSessionId,
-      targetSessionIds: [remoteSessionId],
-      event: content['event'] as String,
-      channelId: channelId,
-      payload: content['payload'] as Map<String, dynamic>,
-    )]);
+    try {
+      await _sendNotifications([PeerNotification(
+        senderSessionId: selfSessionId,
+        targetSessionIds: [remoteSessionId],
+        event: content['event'] as String,
+        channelId: channelId,
+        payload: content['payload'] as Map<String, dynamic>,
+      )]);
+      debugPrint('[PC:$remoteSessionId] --> ${content['event']} sent OK');
+    } catch (e, st) {
+      debugPrint('[PC:$remoteSessionId] --> ${content['event']} FAILED: $e\n$st');
+    }
   }
 
   Future<void> dispose() async {
@@ -270,6 +317,7 @@ class WebRtcService {
   MediaStream? _localStream;
   final Map<int, PeerConnection> _peers = {};
   final Map<int, List<Map<String, dynamic>>> _pendingOffers = {};
+  final Set<int> _addingPeers = {};
 
   final void Function(int sessionId, RTCVideoRenderer renderer) onRemoteVideoReady;
   final void Function(int sessionId, Map<String, dynamic> info) onRemoteInfo;
@@ -303,6 +351,8 @@ class WebRtcService {
     required List<IceServer> iceServers,
   }) async {
     if (_peers.containsKey(remoteSessionId)) return;
+    if (_addingPeers.contains(remoteSessionId)) return; // concurrent dedup
+    _addingPeers.add(remoteSessionId);
 
     final renderer = RTCVideoRenderer();
     await renderer.initialize();
@@ -329,6 +379,7 @@ class WebRtcService {
 
     await peer.prepare(_localStream);
     _peers[remoteSessionId] = peer;
+    _addingPeers.remove(remoteSessionId);
 
     // Flush any offers that arrived before the peer was ready
     final pending = _pendingOffers.remove(remoteSessionId) ?? [];
@@ -339,10 +390,16 @@ class WebRtcService {
 
   Future<void> handleSignalingEvent(int senderSessionId, String event, Map<String, dynamic> payload) async {
     final peer = _peers[senderSessionId];
+    debugPrint('[WebRTC] signalingEvent from:$senderSessionId event:$event peer:${peer != null}');
     if (peer == null) {
       if (event == 'offer') {
-        _pendingOffers.putIfAbsent(senderSessionId, () => []).add(payload);
-        debugPrint('[WebRTC] buffered offer for $senderSessionId');
+        final seq = payload['sequence'] as int? ?? 0;
+        final pending = _pendingOffers.putIfAbsent(senderSessionId, () => []);
+        // Dedup: don't buffer the same sequence twice
+        if (!pending.any((p) => (p['sequence'] as int? ?? 0) == seq)) {
+          pending.add(payload);
+          debugPrint('[WebRTC] buffered offer for $senderSessionId (seq:$seq)');
+        }
       }
       return;
     }

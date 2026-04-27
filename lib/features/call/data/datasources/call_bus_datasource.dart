@@ -20,6 +20,7 @@ class OdooBusDatasource {
   final _log = Logger(printer: PrettyPrinter(methodCount: 0));
 
   int _lastBusId = 0;
+  final Set<int> _seenIds = {};
   bool _intentionalClose = false;
   bool _isConnecting = false;
   int _reconnectAttempt = 0;
@@ -156,6 +157,8 @@ class OdooBusDatasource {
         final n = frame as Map<String, dynamic>;
         final event = BusEventModel.fromNotification(n);
         if (event.notificationId > _lastBusId) _lastBusId = event.notificationId;
+        if (_seenIds.contains(event.notificationId)) continue; // dedup
+        _seenIds.add(event.notificationId);
         _log.d('[Bus] ← id:${event.notificationId} type:${event.type.name}\n${jsonEncode(event.payload)}');
         _controller.add(event);
       }
@@ -222,9 +225,10 @@ class OdooBusDatasource {
           _log.d('[Bus] HTTP poll got ${notifications.length} events');
           for (final n in notifications) {
             final notification = n as Map<String, dynamic>;
-            // Wrap in the expected bus frame format if needed
             final event = BusEventModel.fromNotification(notification);
             if (event.notificationId > _lastBusId) _lastBusId = event.notificationId;
+            if (_seenIds.contains(event.notificationId)) continue; // dedup
+            _seenIds.add(event.notificationId);
             _log.d('[Bus] HTTP ← id:${event.notificationId} type:${event.type.name}');
             _controller.add(event);
           }
@@ -244,6 +248,8 @@ class OdooBusDatasource {
     _wsSub = null;
     _ws?.close();
     _ws = null;
+    // Keep only recent ids to avoid unbounded growth; trim to last 500
+    if (_seenIds.length > 500) _seenIds.clear();
   }
 
   void disconnect() {
